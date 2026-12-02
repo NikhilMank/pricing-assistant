@@ -215,6 +215,9 @@ def rule_tests() -> None:
                 raise self.errors.pop(0)
             return "answer"
 
+        def with_structured_output(self, schema):
+            return self  # the same errors and calls, whatever the schema
+
     rate_limit = Exception("429 RESOURCE_EXHAUSTED. Resource exhausted. Please try again later.")
     dropped = type("RemoteProtocolError", (Exception,), {})("peer closed connection without sending complete message body")
     llm = Flaky(dropped)
@@ -243,6 +246,47 @@ def rule_tests() -> None:
         other_ok = llm.calls == 1
     check(other_ok, "any other error is passed on unchanged")
     check(issubclass(agents.ModelBusyError, RuntimeError), "the busy error is a RuntimeError, so the API answers 429 with its message")
+
+    # structured output: the shape of each answer is fixed by a schema, not by words in the prompt
+    from typing import get_args
+    check(list(agents.Analysis.model_fields) == ["summary", "confidence_note", "caveat"]
+          and list(agents.Proposal.model_fields) == ["action", "price", "reasoning"]
+          and list(agents.Review.model_fields) == ["verdict", "fix", "comment"],
+          "the three schemas have exactly the fields the graph and the page use")
+    check(get_args(agents.Proposal.model_fields["action"].annotation) == ("hold", "raise", "cut", "test_price")
+          and get_args(agents.Review.model_fields["verdict"].annotation) == ("approve", "adjust", "reject")
+          and get_args(agents.Review.model_fields["fix"].annotation) == ("analysis", "proposal"),
+          "the schemas allow only the known actions, verdicts and fix values")
+    check(not any(w in text for text in (agents.COMMON, agents.ANALYST, agents.STRATEGIST, agents.REVIEWER) for w in ("JSON object", "Return {")),
+          "the prompts no longer ask for JSON in words")
+
+    class Answers:
+        """A stand-in model that gives the next answer from a list each time it is called."""
+        def __init__(self, *answers):
+            self.answers, self.calls = list(answers), 0
+
+        def with_structured_output(self, schema):
+            return self
+
+        def invoke(self, messages):
+            self.calls += 1
+            return self.answers.pop(0)
+
+    good = agents.Review(verdict="approve", fix="proposal", comment="Fine.")
+    llm = Answers(good)
+    check(agents.ask_structured(llm, "s", "u", agents.Review) == {"verdict": "approve", "fix": "proposal", "comment": "Fine."} and llm.calls == 1,
+          "an answer of the schema's shape is returned as a plain dict")
+    llm = Answers({"verdict": "adjust", "fix": "analysis", "comment": "Weak."})
+    check(agents.ask_structured(llm, "s", "u", agents.Review)["fix"] == "analysis", "an answer given as a dict is checked against the schema and accepted")
+    llm = Answers(None, good)
+    check(agents.ask_structured(llm, "s", "u", agents.Review)["verdict"] == "approve" and llm.calls == 2, "no answer: one more try")
+    llm = Answers({"verdict": "maybe", "fix": "proposal", "comment": "?"}, {"comment": "no verdict"})
+    try:
+        agents.ask_structured(llm, "s", "u", agents.Review)
+        bad_ok = False
+    except ValueError as e:
+        bad_ok = llm.calls == 2 and "valid JSON" in str(e)
+    check(bad_ok, "answers that do not fit the schema: two tries, then an error")
     from fastapi.testclient import TestClient
     from app import main as api_main
     real_analyze = agents.analyze
@@ -333,6 +377,10 @@ def rule_tests() -> None:
                 raise self.error
             return self.name
 
+        def with_structured_output(self, schema):
+            self.schema = schema  # remember which shape this model was asked for
+            return self
+
     def chain(*specs):
         agents._cooling.clear()
         models = {n: Model(n, err) for n, err in specs}
@@ -344,6 +392,9 @@ def rule_tests() -> None:
     check(c.invoke([]) == "b" and c.used == "b" and m["c"].calls == 0, "a busy model is skipped: the next one answers")
     c, m = chain(("a", gone), ("b", Exception("504 DEADLINE_EXCEEDED: timed out")), ("c", None))
     check(c.invoke([]) == "c" and c.used == "c", "an unavailable model and a slow model are skipped: the third answers")
+    c, m = chain(("a", busy), ("b", None))
+    check(c.with_structured_output(agents.Review).invoke([]) == "b" and m["b"].schema is agents.Review and c.used == "b",
+          "with structured output the schema goes to the model that answers, and `used` is still set")
     c, m = chain(("a", ValueError("bad request")), ("b", None))
     try:
         c.invoke([])

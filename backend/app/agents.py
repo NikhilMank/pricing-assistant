@@ -9,12 +9,16 @@ Rules of the design:
   says where the fix starts: the analysis (back to the analyst, then the strategist again) or the proposal (back to
   the strategist). The loop is capped in code (MAX_STRATEGIST_RUNS passes, LOOP_SECONDS_LIMIT seconds).
 - The reviewer can use a stronger model than the other two agents (get_chat_model("reviewer")).
+- Each answer is asked for in a fixed shape (structured output: the model provider forces the field names, types and
+  allowed values), so the code does not have to find and repair JSON in free text. The shape is not a check of the
+  content: prices and numbers are still checked by plain Python.
 """
 import json
 import os
-import re
 import time
-from typing import TypedDict
+from typing import Literal, TypedDict
+
+from pydantic import BaseModel
 
 from app.checks import run_checks
 from app.store import find_series, results
@@ -138,6 +142,17 @@ class FakeChat:
                    "fix": os.environ.get("FAKE_REVIEWER_FIX", "proposal")}
         return AIMessage(content=json.dumps(out))
 
+    def with_structured_output(self, schema):
+        """Like a real model with structured output: the answer comes back as an object of `schema`. It is built without
+        checking the values, like a model that ignored the schema, so the code that handles odd values stays tested."""
+        fake = self
+
+        class Structured:
+            def invoke(self, messages):
+                return schema.model_construct(**json.loads(fake.invoke(messages).content))
+
+        return Structured()
+
 
 class FallbackChat:
     """A list of models, best first. A call goes to the first model; if that one is busy (rate limit), too slow or
@@ -152,13 +167,25 @@ class FallbackChat:
             self._clients[name] = self._build(name)
         return self._clients[name]
 
-    def invoke(self, messages):
+    def with_structured_output(self, schema):
+        """The same chain, but every model answers in the shape of `schema` (structured output). Failover, the skip list
+        and `used` are the ones of this chain."""
+        chain = self
+
+        class Structured:
+            def invoke(self, messages):
+                return chain.invoke(messages, schema)
+
+        return Structured()
+
+    def invoke(self, messages, schema=None):
         started, last = time.monotonic(), None
         # models that just failed are skipped for a while (unless all of them did: then they are all tried again)
         ready = [m for m in self.models if _cooling.get(m, 0) <= started] or self.models
         for name in ready:
             try:
-                answer = self.build(name).invoke(messages)
+                client = self.build(name)
+                answer = (client.with_structured_output(schema) if schema else client).invoke(messages)
                 self.used = name
                 return answer
             except Exception as e:
@@ -219,7 +246,7 @@ def get_chat_model(role: str = "agent"):
 
         return FallbackChat(names, build)
     if provider == "bedrock":
-        default_model = os.environ.get("BEDROCK_MODEL_ID", "eu.anthropic.claude-haiku-4-5-20251001-v1:0")
+        default_model = os.environ.get("BEDROCK_MODEL_ID", "eu.anthropic.claude-haiku-5-5")
         model_id = os.environ.get("BEDROCK_REVIEWER_MODEL_ID", default_model) if reviewer else default_model
 
         def build(name):
@@ -281,34 +308,53 @@ def invoke_with_retry(llm, messages, waits=(3, 8)):
             raise
 
 
-def ask_json(llm, system: str, user: str, keys: list[str]) -> dict:
-    """Ask the model, expect a JSON object with the given keys. Tries twice, then raises."""
+def ask_structured(llm, system: str, user: str, schema) -> dict:
+    """Ask the model for an answer in the shape of `schema` (structured output: the provider forces the field names,
+    types and allowed values, so there is no text to search and repair). Returns a plain dict. Tries twice, then raises."""
     from langchain_core.messages import HumanMessage, SystemMessage
+    structured = llm.with_structured_output(schema)
     last_error = None
     for _ in range(2):
-        text = invoke_with_retry(llm, [SystemMessage(content=system), HumanMessage(content=user)]).content
-        if isinstance(text, list):  # some models return a list of content blocks
-            text = "".join(block.get("text", "") if isinstance(block, dict) else str(block) for block in text)
-        match = re.search(r"\{.*\}", text, re.S)
         try:
-            obj = json.loads(match.group(0)) if match else None
-            if isinstance(obj, dict) and all(k in obj for k in keys):
-                return obj
-            last_error = f"missing keys {keys}"
-        except json.JSONDecodeError as e:
+            answer = invoke_with_retry(structured, [SystemMessage(content=system), HumanMessage(content=user)])
+            if isinstance(answer, dict):  # some providers give a dict instead of an object
+                answer = schema.model_validate(answer)
+            if answer is not None:
+                return answer.model_dump()
+            last_error = "no answer"
+        except ValueError as e:  # an answer that does not fit the shape (pydantic and the output parsers raise ValueError)
             last_error = str(e)
     raise ValueError(f"Model did not return valid JSON ({last_error})")
 
 
 # ---------------------------------------------------------------- 4. The three roles
 
+# The shape of each answer. The provider forces these field names, types and allowed values; what to write in them
+# (length, wording, rules) is in the prompts below.
+class Analysis(BaseModel):
+    summary: str
+    confidence_note: str
+    caveat: str
+
+
+class Proposal(BaseModel):
+    action: Literal["hold", "raise", "cut", "test_price"]
+    price: float
+    reasoning: str
+
+
+class Review(BaseModel):
+    verdict: Literal["approve", "adjust", "reject"]
+    fix: Literal["analysis", "proposal"]  # only matters for "adjust"
+    comment: str
+
+
 COMMON = ("You write for a non-technical business manager at a lamp retailer. Use plain words, short sentences. "
           "The numbers in DATA were calculated by our system. NEVER calculate or invent numbers. "
           "Quote numbers exactly as they appear in DATA (same rounding). All prices are in EUR: always write EUR, never francs "
           "or any other currency. Describe every price change as a move from usual_price to the proposed price, because "
           "the profit change in DATA is measured from usual_price; mention latest_price only if you say that it is the latest price. Do not derive new numbers (for example "
-          "do not state what a 10% price change would do to sales); describe such effects in words only. "
-          "Answer with one JSON object and nothing else.")
+          "do not state what a 10% price change would do to sales); describe such effects in words only.")
 
 ANALYST = ("ROLE: analyst\n" + COMMON + "\nExplain what the data says for this product in this market: how price-sensitive "
            "buyers are (elasticity), how sure we are (confidence tier and interval) and what the recommendation is. "
@@ -317,7 +363,7 @@ ANALYST = ("ROLE: analyst\n" + COMMON + "\nExplain what the data says for this p
            "also holds without the promotion weeks. If REVIEWER FEEDBACK is given, your earlier analysis was found weak: fix "
            "exactly what it criticises. If EARLIER ATTEMPTS is given, those are your earlier analyses that were already sent back, each with "
            "the reviewer's comment: do not repeat their mistakes. "
-           'Return {"summary": 2-3 sentences, "confidence_note": 1 sentence, "caveat": 1-2 sentences about uncertainty}.')
+           "Write the summary in 2-3 sentences, the confidence_note in 1 sentence and the caveat in 1-2 sentences about uncertainty.")
 
 STRATEGIST = ("ROLE: strategist\n" + COMMON + "\nPropose the pricing action. You may only choose a price between usual_price and "
               "recommended_price (inclusive): you can be more careful than the recommendation, never bolder. "
@@ -325,7 +371,7 @@ STRATEGIST = ("ROLE: strategist\n" + COMMON + "\nPropose the pricing action. You
               "promotion weeks. If REVIEWER FEEDBACK is given, address it. "
               "If EARLIER ATTEMPTS is given, those are your earlier proposals that were already sent back, each with the reviewer's "
               "comment: do not repeat their mistakes. "
-              'Return {"action": "hold" | "raise" | "cut" | "test_price", "price": number from DATA, "reasoning": 2 sentences}.')
+              "Choose the action (hold, raise, cut or test_price), a price taken from DATA, and write the reasoning in 2 sentences.")
 
 REVIEWER = ("ROLE: reviewer\n" + COMMON + "\nYou are the risk reviewer. You get DATA (what the analyst and the strategist were given), "
             "the ANALYSIS the analyst wrote from it and the PROPOSAL the strategist wrote from both. Check the ANALYSIS against DATA: "
@@ -341,7 +387,7 @@ REVIEWER = ("ROLE: reviewer\n" + COMMON + "\nYou are the risk reviewer. You get 
             "If EARLIER REVIEWS is given, this analysis or proposal was already sent back before. Each earlier entry shows what you "
             "judged then (the analysis and proposal, your verdict and your comment). Check whether each earlier complaint is now fixed: "
             "approve if it is and nothing else is wrong, and do not repeat a complaint that has been fixed; if it is not fixed, say so. "
-            'Return {"verdict": "approve" | "adjust" | "reject", "fix": "analysis" | "proposal", "comment": 1-2 sentences}.')
+            "Write the comment in 1-2 sentences. Always fill in fix; it is only used with 'adjust'.")
 
 
 class State(TypedDict, total=False):
@@ -378,7 +424,7 @@ def build_graph(llm, reviewer_llm=None):
             before = earlier_attempts(state["history"], "analysis", "analysis")
             if before:
                 user += "\nEARLIER ATTEMPTS: " + json.dumps(before)
-        analysis = ask_json(llm, ANALYST, user, ["summary", "confidence_note", "caveat"])
+        analysis = ask_structured(llm, ANALYST, user, Analysis)
         return {"analysis": analysis, "analyst_runs": state.get("analyst_runs", 0) + 1,
                 "models": {**state.get("models", {}), "analyst": model_info(llm)}}
 
@@ -390,7 +436,7 @@ def build_graph(llm, reviewer_llm=None):
         before = earlier_attempts(state.get("history", []), "proposal", "proposal")
         if before:
             user += "\nEARLIER ATTEMPTS: " + json.dumps(before)
-        proposal = ask_json(llm, STRATEGIST, user, ["action", "price", "reasoning"])
+        proposal = ask_structured(llm, STRATEGIST, user, Proposal)
         return {"proposal": proposal, "strategist_runs": state.get("strategist_runs", 0) + 1,
                 "models": {**state.get("models", {}), "strategist": model_info(llm)}}
 
@@ -400,7 +446,7 @@ def build_graph(llm, reviewer_llm=None):
         history = state.get("history", [])
         if history:  # a repeat review: show what was judged and asked before
             user += "\nEARLIER REVIEWS: " + json.dumps(history)
-        review = ask_json(reviewer_llm, REVIEWER, user, ["verdict", "comment"])
+        review = ask_structured(reviewer_llm, REVIEWER, user, Review)
         if review.get("fix") not in ("analysis", "proposal"):  # missing or odd value: the safe default
             review["fix"] = "proposal"
         entry = {"review_number": len(history) + 1, "analysis": state["analysis"], "proposal": state["proposal"],
